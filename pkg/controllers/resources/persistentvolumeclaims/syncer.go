@@ -162,6 +162,14 @@ func (s *persistentVolumeClaimSyncer) Sync(ctx *synccontext.SyncContext, event *
 
 func (s *persistentVolumeClaimSyncer) SyncToVirtual(ctx *synccontext.SyncContext, event *synccontext.SyncToVirtualEvent[*corev1.PersistentVolumeClaim]) (_ ctrl.Result, retErr error) {
 	if event.VirtualOld != nil || translate.ShouldDeleteHostObject(event.Host) {
+		// The virtual PVC is gone (e.g. force deleted by removing its finalizer inside the vCluster) but the
+		// host PVC is still terminating, typically because the host pvc-protection finalizer is held by a
+		// completed host pod. Mirror the virtual deletion and release the host PVC as well, so the bound PV
+		// becomes Released on both sides.
+		if event.Host.DeletionTimestamp != nil {
+			return ctrl.Result{}, s.removeHostPVCProtectionFinalizer(ctx, event.Host)
+		}
+
 		// virtual object is not here anymore, so we delete
 		return patcher.DeleteHostObject(ctx, event.Host, event.VirtualOld, "virtual object was deleted")
 	}
@@ -284,4 +292,37 @@ func recreatePersistentVolumeClaim(ctx *synccontext.SyncContext, virtualClient c
 	}
 
 	return vPVC, nil
+}
+
+// pvcProtectionFinalizer is the finalizer the kube-controller-manager's pvc-protection controller
+// adds to every PVC and only releases once no pod references the claim anymore.
+const pvcProtectionFinalizer = "kubernetes.io/pvc-protection"
+
+// removeHostPVCProtectionFinalizer drops the pvc-protection finalizer from a terminating host PVC
+// that was created by this vCluster. Other finalizers (e.g. snapshot or backup protection added by
+// host tooling) are left untouched.
+func (s *persistentVolumeClaimSyncer) removeHostPVCProtectionFinalizer(ctx *synccontext.SyncContext, pPvc *corev1.PersistentVolumeClaim) error {
+	if !translate.Default.IsManaged(ctx, pPvc) {
+		return nil
+	}
+
+	finalizers := make([]string, 0, len(pPvc.Finalizers))
+	for _, f := range pPvc.Finalizers {
+		if f != pvcProtectionFinalizer {
+			finalizers = append(finalizers, f)
+		}
+	}
+	if len(finalizers) == len(pPvc.Finalizers) {
+		return nil
+	}
+
+	updated := pPvc.DeepCopy()
+	updated.Finalizers = finalizers
+	ctx.Log.Infof("remove %s finalizer from host persistent volume claim %s/%s, because virtual persistent volume claim was deleted", pvcProtectionFinalizer, pPvc.Namespace, pPvc.Name)
+	err := ctx.PhysicalClient.Patch(ctx, updated, client.MergeFromWithOptions(pPvc, client.MergeFromWithOptimisticLock{}))
+	if err != nil && !kerrors.IsNotFound(err) {
+		return fmt.Errorf("remove %s finalizer from host persistent volume claim %s/%s: %w", pvcProtectionFinalizer, pPvc.Namespace, pPvc.Name, err)
+	}
+
+	return nil
 }

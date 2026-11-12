@@ -48,7 +48,7 @@ func (s *persistentVolumeSyncer) translateBackwards(pPv *corev1.PersistentVolume
 func (s *persistentVolumeSyncer) translateUpdateBackwards(ctx *synccontext.SyncContext, vPv *corev1.PersistentVolume, pPv *corev1.PersistentVolume, vPvc *corev1.PersistentVolumeClaim) error {
 	// build virtual persistent volume
 	translatedSpec := *pPv.Spec.DeepCopy()
-	isStorageClassCreatedOnVirtual, isClaimRefCreatedOnVirtual := false, false
+	isStorageClassCreatedOnVirtual, isClaimRefCreatedOnVirtual, isClaimRefClearedOnVirtual := false, false, false
 	if vPvc != nil && vPv.Spec.ClaimRef != nil {
 		if translatedSpec.ClaimRef == nil {
 			translatedSpec.ClaimRef = &corev1.ObjectReference{}
@@ -77,6 +77,13 @@ func (s *persistentVolumeSyncer) translateUpdateBackwards(ctx *synccontext.SyncC
 
 			isClaimRefCreatedOnVirtual = claimRef.Name == translatedSpec.ClaimRef.Name && claimRef.Namespace == translatedSpec.ClaimRef.Namespace
 		}
+
+		// The virtual PVC is gone and the claimRef was cleared on the virtual PV, while the host PV still
+		// references a host PVC of this vCluster (e.g. it is still terminating, or the host ClaimRef has not
+		// been cleared yet). Never copy that host claimRef back: it carries host names that mean nothing
+		// inside the vCluster and would undo the admin's release of the PV.
+		isClaimRefClearedOnVirtual = vPvc == nil && vPv.Spec.ClaimRef == nil && translatedSpec.ClaimRef != nil &&
+			translate.Default.IsTargetedNamespace(ctx, translatedSpec.ClaimRef.Namespace)
 	}
 
 	// check storage class. Do not copy the name, if it was created on virtual.
@@ -86,8 +93,8 @@ func (s *persistentVolumeSyncer) translateUpdateBackwards(ctx *synccontext.SyncC
 		}
 	}
 
-	// check claim ref. Do not copy, if it was created on virtual.
-	if !equality.Semantic.DeepEqual(vPv.Spec.ClaimRef, translatedSpec.ClaimRef) && !isClaimRefCreatedOnVirtual {
+	// check claim ref. Do not copy, if it was created or cleared on virtual.
+	if !equality.Semantic.DeepEqual(vPv.Spec.ClaimRef, translatedSpec.ClaimRef) && !isClaimRefCreatedOnVirtual && !isClaimRefClearedOnVirtual {
 		if pPv.Status.Phase != corev1.VolumeAvailable {
 			vPv.Spec.ClaimRef = translatedSpec.ClaimRef
 		}

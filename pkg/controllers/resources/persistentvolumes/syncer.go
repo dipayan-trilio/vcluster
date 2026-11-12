@@ -184,16 +184,22 @@ func (s *persistentVolumeSyncer) Sync(ctx *synccontext.SyncContext, event *syncc
 		return patcher.DeleteVirtualObject(ctx, event.Virtual, event.Host, "there is no virtual persistent volume claim with that volume")
 	}
 
-	// If admin cleared ClaimRef on virtual PV, propagate to host PV so both become Available
-	if event.Virtual.Spec.ClaimRef == nil && event.VirtualOld.Spec.ClaimRef != nil &&
+	// If admin cleared ClaimRef on virtual PV, propagate to host PV so both become Available.
+	// A Released host PV always gets synced to virtual with a non-nil ClaimRef (see translateBackwards
+	// and translateUpdateBackwards), so a nil virtual ClaimRef here can only mean it was cleared in the
+	// virtual cluster. Do not rely on VirtualOld: the object cache may already hold the cleared version
+	// (syncer restart, or a follow-up reconcile against a stale host informer), in which case the host
+	// ClaimRef would otherwise get copied back into the virtual PV by translateUpdateBackwards.
+	if event.Virtual.Spec.ClaimRef == nil &&
 		event.Host.Spec.ClaimRef != nil && event.Host.Status.Phase == corev1.VolumeReleased {
 		updated := event.Host.DeepCopy()
 		updated.Spec.ClaimRef = nil
 		err = ctx.PhysicalClient.Update(ctx.Context, updated)
 		if err != nil {
-			return ctrl.Result{}, err
+			return ctrl.Result{}, fmt.Errorf("clear host ClaimRef: %w", err)
 		}
-		event.Host.Spec.ClaimRef = nil
+		// carry over the new resourceVersion, otherwise the deferred patch below conflicts
+		updated.DeepCopyInto(event.Host)
 	}
 
 	// update the physical persistent volume if the virtual has changed
