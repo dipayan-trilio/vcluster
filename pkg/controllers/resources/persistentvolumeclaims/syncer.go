@@ -113,6 +113,11 @@ func (s *persistentVolumeClaimSyncer) Sync(ctx *synccontext.SyncContext, event *
 
 		return ctrl.Result{}, nil
 	} else if event.Virtual.DeletionTimestamp != nil {
+		// make sure a Retain set on the virtual PV is on the host PV before the host PVC goes away,
+		// otherwise the host PV may get reclaimed with the old Delete policy
+		if err := s.ensureHostPVRetained(ctx, event.Host); err != nil {
+			return ctrl.Result{}, err
+		}
 		return patcher.DeleteHostObjectWithOptions(ctx, event.Host, event.Virtual, "virtual persistent volume claim is being deleted", &client.DeleteOptions{
 			GracePeriodSeconds: event.Virtual.DeletionGracePeriodSeconds,
 			Preconditions:      metav1.NewUIDPreconditions(string(event.Host.UID)),
@@ -162,6 +167,11 @@ func (s *persistentVolumeClaimSyncer) Sync(ctx *synccontext.SyncContext, event *
 
 func (s *persistentVolumeClaimSyncer) SyncToVirtual(ctx *synccontext.SyncContext, event *synccontext.SyncToVirtualEvent[*corev1.PersistentVolumeClaim]) (_ ctrl.Result, retErr error) {
 	if event.VirtualOld != nil || translate.ShouldDeleteHostObject(event.Host) {
+		// make sure a Retain set on the virtual PV is on the host PV before the host PVC goes away
+		if err := s.ensureHostPVRetained(ctx, event.Host); err != nil {
+			return ctrl.Result{}, err
+		}
+
 		// The virtual PVC is gone (e.g. force deleted by removing its finalizer inside the vCluster) but the
 		// host PVC is still terminating, typically because the host pvc-protection finalizer is held by a
 		// completed host pod. Mirror the virtual deletion and release the host PVC as well, so the bound PV
@@ -322,6 +332,55 @@ func (s *persistentVolumeClaimSyncer) removeHostPVCProtectionFinalizer(ctx *sync
 	err := ctx.PhysicalClient.Patch(ctx, updated, client.MergeFromWithOptions(pPvc, client.MergeFromWithOptimisticLock{}))
 	if err != nil && !kerrors.IsNotFound(err) {
 		return fmt.Errorf("remove %s finalizer from host persistent volume claim %s/%s: %w", pvcProtectionFinalizer, pPvc.Namespace, pPvc.Name, err)
+	}
+
+	return nil
+}
+
+// ensureHostPVRetained copies a Retain reclaim policy from the virtual PV to the host PV bound to the
+// given host PVC. The PV syncer also does this, but it runs independently of the PVC syncer: if the
+// PVC is deleted right after the virtual PV was patched to Retain, the host PVC can be deleted before
+// the PV syncer has caught up, and the host PV is then reclaimed with its old Delete policy, deleting
+// the underlying volume. Only Retain is propagated here, the safe direction.
+func (s *persistentVolumeClaimSyncer) ensureHostPVRetained(ctx *synccontext.SyncContext, pPvc *corev1.PersistentVolumeClaim) error {
+	if s.useFakePersistentVolumes || pPvc.Spec.VolumeName == "" {
+		return nil
+	}
+
+	pPv := &corev1.PersistentVolume{}
+	err := ctx.PhysicalClient.Get(ctx, types.NamespacedName{Name: pPvc.Spec.VolumeName}, pPv)
+	if err != nil {
+		if kerrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get host persistent volume %s: %w", pPvc.Spec.VolumeName, err)
+	}
+	if pPv.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimRetain || pPv.DeletionTimestamp != nil {
+		return nil
+	}
+
+	vName := mappings.HostToVirtual(ctx, pPv.Name, "", nil, mappings.PersistentVolumes())
+	if vName.Name == "" {
+		return nil
+	}
+	vPv := &corev1.PersistentVolume{}
+	err = ctx.VirtualClient.Get(ctx, types.NamespacedName{Name: vName.Name}, vPv)
+	if err != nil {
+		if kerrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get virtual persistent volume %s: %w", vName.Name, err)
+	}
+	if vPv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
+		return nil
+	}
+
+	updated := pPv.DeepCopy()
+	updated.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain
+	ctx.Log.Infof("set reclaim policy of host persistent volume %s to Retain before deleting host pvc %s/%s, because virtual persistent volume %s is Retain", pPv.Name, pPvc.Namespace, pPvc.Name, vPv.Name)
+	err = ctx.PhysicalClient.Patch(ctx, updated, client.MergeFromWithOptions(pPv, client.MergeFromWithOptimisticLock{}))
+	if err != nil {
+		return fmt.Errorf("set reclaim policy of host persistent volume %s to Retain: %w", pPv.Name, err)
 	}
 
 	return nil

@@ -202,6 +202,15 @@ func (s *persistentVolumeSyncer) Sync(ctx *synccontext.SyncContext, event *syncc
 		updated.DeepCopyInto(event.Host)
 	}
 
+	// If admin pointed the ClaimRef of a released virtual PV at another existing virtual PVC,
+	// pre-bind the host PV to the matching host PVC so the host PV binder can bind them.
+	rebindPvc, err := s.rebindHostClaimRef(ctx, event.Virtual, event.Host)
+	if err != nil {
+		return ctrl.Result{}, err
+	} else if rebindPvc != nil {
+		vPvc = rebindPvc
+	}
+
 	// update the physical persistent volume if the virtual has changed
 	if event.Virtual.Annotations[constants.HostClusterPersistentVolumeAnnotation] == "" && event.Virtual.DeletionTimestamp != nil {
 		if event.Host.DeletionTimestamp != nil {
@@ -318,6 +327,61 @@ func (s *persistentVolumeSyncer) SyncToVirtual(ctx *synccontext.SyncContext, eve
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// rebindHostClaimRef propagates a ClaimRef that was changed on a virtual PV to another existing
+// virtual PVC down to the host PV. Binding only happens on the host (the virtual PV binder is
+// disabled), so without this the host PV keeps referencing the old host PVC and the virtual edit
+// gets reverted. Only Released or Available host PVs are touched: for Bound PVs the host stays
+// the source of truth. The host ClaimRef is written without UID / resourceVersion (pre-binding),
+// because the virtual PVC UID does not match the host PVC UID; the host binder fills them in.
+// Returns the virtual PVC the host PV was pre-bound to, or nil if nothing was changed.
+func (s *persistentVolumeSyncer) rebindHostClaimRef(ctx *synccontext.SyncContext, vPv, pPv *corev1.PersistentVolume) (*corev1.PersistentVolumeClaim, error) {
+	vRef := vPv.Spec.ClaimRef
+	if vRef == nil || vRef.Name == "" || (vRef.Kind != "" && vRef.Kind != "PersistentVolumeClaim") {
+		return nil, nil
+	}
+	if pPv.Status.Phase != corev1.VolumeReleased && pPv.Status.Phase != corev1.VolumeAvailable {
+		return nil, nil
+	}
+
+	// the referenced claim must exist in the vCluster, otherwise the claimRef may just be a stale
+	// copy of the host claimRef (host names) and must not be pushed down
+	vPvc := &corev1.PersistentVolumeClaim{}
+	err := s.virtualClient.Get(ctx, types.NamespacedName{Name: vRef.Name, Namespace: vRef.Namespace}, vPvc)
+	if err != nil {
+		if kerrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get virtual pvc %s/%s: %w", vRef.Namespace, vRef.Name, err)
+	}
+
+	hostPvc := mappings.VirtualToHost(ctx, vPvc.Name, vPvc.Namespace, mappings.PersistentVolumeClaims())
+	if hostPvc.Name == "" {
+		return nil, nil
+	}
+
+	// already pointing at the right host claim
+	if pPv.Spec.ClaimRef != nil && pPv.Spec.ClaimRef.Name == hostPvc.Name && pPv.Spec.ClaimRef.Namespace == hostPvc.Namespace {
+		return vPvc, nil
+	}
+
+	updated := pPv.DeepCopy()
+	updated.Spec.ClaimRef = &corev1.ObjectReference{
+		Kind:       "PersistentVolumeClaim",
+		APIVersion: "v1",
+		Name:       hostPvc.Name,
+		Namespace:  hostPvc.Namespace,
+	}
+	ctx.Log.Infof("pre-bind host persistent volume %s to host pvc %s/%s, because claimRef of virtual persistent volume was changed to %s/%s", pPv.Name, hostPvc.Namespace, hostPvc.Name, vPvc.Namespace, vPvc.Name)
+	err = ctx.PhysicalClient.Update(ctx.Context, updated)
+	if err != nil {
+		return nil, fmt.Errorf("pre-bind host ClaimRef: %w", err)
+	}
+
+	// carry over the new resourceVersion, otherwise the deferred patch conflicts
+	updated.DeepCopyInto(pPv)
+	return vPvc, nil
 }
 
 func (s *persistentVolumeSyncer) shouldSync(ctx *synccontext.SyncContext, pObj *corev1.PersistentVolume) (bool, *corev1.PersistentVolumeClaim, error) {
