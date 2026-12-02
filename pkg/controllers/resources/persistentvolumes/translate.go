@@ -7,6 +7,7 @@ import (
 	"github.com/loft-sh/vcluster/pkg/util/translate"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -105,26 +106,40 @@ func (s *persistentVolumeSyncer) translateUpdateBackwards(ctx *synccontext.SyncC
 }
 
 // isClaimRefPreBoundOnVirtual reports whether the claimRef of the virtual PV was pointed at another PVC inside the
-// vCluster (pre-binding, e.g. handing the volume over from one PVC to another), and the host PV hasn't followed yet.
-// A claimRef without UID is a pre-bind in Kubernetes: the PV is reserved for that claim, which is bound later.
-// A claimRef synced from the host always carries a UID, so a UID-less claimRef can only have been written in the
-// vCluster. Copying the host claimRef back would undo the pre-bind before the host can take it over: the host PV
-// is moved to the new claim by rebindHostClaimRef once it is Released, and the claimRef gets its UID once bound.
+// vCluster (e.g. handing the volume over from one PVC to another), and the host PV hasn't followed yet. Copying the
+// host claimRef back would undo that before the host can take it over: the host PV is moved to the new claim by
+// rebindHostClaimRef once it is Released.
+//
+// A claimRef synced from the host always names the virtual PVC of the host claimRef, so one naming another PVC was
+// written in the vCluster, if it is either
+//   - without UID: a pre-bind, the PV is reserved for that claim, which may not exist yet, or
+//   - with the UID of the existing virtual PVC it names.
+//
+// A claimRef with a UID that doesn't match is stale (the PVC was deleted or recreated) and the host wins.
 func isClaimRefPreBoundOnVirtual(ctx *synccontext.SyncContext, vPv, pPv *corev1.PersistentVolume) bool {
 	vRef := vPv.Spec.ClaimRef
-	if vRef == nil || vRef.UID != "" || vRef.Name == "" || (vRef.Kind != "" && vRef.Kind != "PersistentVolumeClaim") {
+	if vRef == nil || vRef.Name == "" || (vRef.Kind != "" && vRef.Kind != "PersistentVolumeClaim") {
 		return false
 	}
 
-	pRef := pPv.Spec.ClaimRef
-	if pRef == nil {
+	if pRef := pPv.Spec.ClaimRef; pRef != nil {
+		// a verbatim copy of the host claimRef (host names), not a claim of the vCluster
+		if vRef.Name == pRef.Name && vRef.Namespace == pRef.Namespace {
+			return false
+		}
+		hostPvc := mappings.VirtualToHost(ctx, vRef.Name, vRef.Namespace, mappings.PersistentVolumeClaims())
+		if hostPvc.Name == pRef.Name && hostPvc.Namespace == pRef.Namespace {
+			return false
+		}
+	}
+
+	if vRef.UID == "" {
 		return true
 	}
-	// a verbatim copy of the host claimRef (host names), not a claim of the vCluster
-	if vRef.Name == pRef.Name && vRef.Namespace == pRef.Namespace {
-		return false
+	vPvc := &corev1.PersistentVolumeClaim{}
+	if err := ctx.VirtualClient.Get(ctx, types.NamespacedName{Name: vRef.Name, Namespace: vRef.Namespace}, vPvc); err != nil {
+		// keep the virtual claimRef if it can't be checked, overwriting it can't be undone
+		return !kerrors.IsNotFound(err)
 	}
-
-	hostPvc := mappings.VirtualToHost(ctx, vRef.Name, vRef.Namespace, mappings.PersistentVolumeClaims())
-	return hostPvc.Name != pRef.Name || hostPvc.Namespace != pRef.Namespace
+	return vPvc.UID == vRef.UID
 }

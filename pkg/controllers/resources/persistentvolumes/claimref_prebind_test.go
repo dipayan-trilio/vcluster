@@ -19,8 +19,10 @@ import (
 //  2. the new PVC is created with spec.volumeName set to the PV
 //  3. the old PVC is deleted
 //
+// or with the new PVC created first, and the claimRef moved with its UID.
+//
 // The host PV stays bound to the old host PVC until step 3, so the host claimRef must not be copied back over the
-// pre-bind in the meantime. Once the host PV is Released, it is moved to the new host PVC.
+// moved claimRef in the meantime. Once the host PV is Released, it is moved to the new host PVC.
 func TestPreBindClaimRefOnBoundPV(t *testing.T) {
 	oldHostPvc := types.NamespacedName{Name: translate.Default.HostName(nil, "oldpvc", "test").Name, Namespace: "test"}
 	newHostPvc := types.NamespacedName{Name: translate.Default.HostName(nil, "newpvc", "test").Name, Namespace: "test"}
@@ -64,9 +66,15 @@ func TestPreBindClaimRefOnBoundPV(t *testing.T) {
 	vPvPreBoundReleased := vPvPreBound.DeepCopy()
 	vPvPreBoundReleased.Status.Phase = corev1.VolumeReleased
 
-	// a claimRef with UID pointing at another PVC is not a pre-bind: the host claimRef wins
+	// new PVC created first, claimRef moved with its UID
+	vPvMoved := vPvPreBound.DeepCopy()
+	vPvMoved.Spec.ClaimRef.UID = "virtual-new-pvc-uid"
+	vPvMovedReleased := vPvMoved.DeepCopy()
+	vPvMovedReleased.Status.Phase = corev1.VolumeReleased
+
+	// a claimRef with a UID of no existing PVC is stale: the host claimRef wins
 	vPvStale := vPvPreBound.DeepCopy()
-	vPvStale.Spec.ClaimRef.UID = "virtual-new-pvc-uid"
+	vPvStale.Spec.ClaimRef.UID = "deleted-pvc-uid"
 
 	oldVPvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "oldpvc", Namespace: "test", UID: "virtual-old-pvc-uid"},
@@ -151,7 +159,32 @@ func TestPreBindClaimRefOnBoundPV(t *testing.T) {
 			},
 		},
 		{
-			Name:                 "claimRef with UID pointing at another PVC is reverted to the host claimRef",
+			Name:                 "new PVC created first, claimRef moved with its UID, host PV Bound",
+			InitialVirtualState:  []runtime.Object{vPvMoved, oldVPvc, newVPvc},
+			InitialPhysicalState: []runtime.Object{pPvBound, oldPPvc, newPPvc},
+			Sync: func(ctx *synccontext.RegisterContext) {
+				gotV, gotP := runSync(t, ctx)
+				assertVirtualPreBound(t, gotV)
+				assert.Equal(t, string(gotV.Spec.ClaimRef.UID), "virtual-new-pvc-uid")
+				assertHostOnOldPvc(t, gotP)
+			},
+		},
+		{
+			Name:                 "claimRef moved with UID, old PVC deleted, host PV Released and moved to the new host PVC",
+			InitialVirtualState:  []runtime.Object{vPvMovedReleased, newVPvc},
+			InitialPhysicalState: []runtime.Object{pPvReleased, newPPvc},
+			Sync: func(ctx *synccontext.RegisterContext) {
+				gotV, gotP := runSync(t, ctx)
+				assertVirtualPreBound(t, gotV)
+
+				assert.Assert(t, gotP.Spec.ClaimRef != nil)
+				assert.Equal(t, gotP.Spec.ClaimRef.Name, newHostPvc.Name)
+				assert.Equal(t, gotP.Spec.ClaimRef.Namespace, newHostPvc.Namespace)
+				assert.Equal(t, string(gotP.Spec.ClaimRef.UID), "", "host claimRef must be pre-bound without UID")
+			},
+		},
+		{
+			Name:                 "claimRef with a stale UID pointing at another PVC is reverted to the host claimRef",
 			InitialVirtualState:  []runtime.Object{vPvStale, oldVPvc, newVPvc},
 			InitialPhysicalState: []runtime.Object{pPvBound, oldPPvc, newPPvc},
 			Sync: func(ctx *synccontext.RegisterContext) {
