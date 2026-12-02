@@ -57,6 +57,14 @@ func TestDeleteBoundPVWithPVC(t *testing.T) {
 		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeBound},
 	}
 
+	pPvReleased := pPv.DeepCopy()
+	pPvReleased.Status.Phase = corev1.VolumeReleased
+	vPvBound := vPvDeleting.DeepCopy()
+	vPvBound.DeletionTimestamp = nil
+	vPvBound.Finalizers = nil
+	vPvReleased := vPvBound.DeepCopy()
+	vPvReleased.Status.Phase = corev1.VolumeReleased
+
 	syncertesting.RunTests(t, []*syncertesting.SyncTest{
 		{
 			Name:                 "host PV of a deleted virtual PVC is synced while the virtual PV is being deleted",
@@ -99,6 +107,76 @@ func TestDeleteBoundPVWithPVC(t *testing.T) {
 
 				err = syncContext.VirtualClient.Get(ctx, types.NamespacedName{Name: "testpv"}, vObj)
 				assert.Assert(t, kerrors.IsNotFound(err), "virtual PV must be gone, got %v", err)
+			},
+		},
+		{
+			// only the PVC is deleted: the host PV is Released and deleted by the host shortly after
+			Name:                 "Released host PV of a deleted virtual PVC is synced while the virtual PV exists",
+			InitialVirtualState:  []runtime.Object{vPvReleased},
+			InitialPhysicalState: []runtime.Object{pPvReleased},
+			Sync: func(ctx *synccontext.RegisterContext) {
+				syncContext, syncer := newFakeSyncer(t, ctx)
+				managed, err := syncer.IsManaged(syncContext, pPvReleased.DeepCopy())
+				assert.NilError(t, err)
+				assert.Assert(t, managed, "deletion of the Released host PV must reach the virtual PV")
+			},
+		},
+		{
+			Name:                 "Bound host PV of a deleted virtual PVC is not synced, if the virtual PV isn't being deleted",
+			InitialVirtualState:  []runtime.Object{vPvBound},
+			InitialPhysicalState: []runtime.Object{pPv},
+			Sync: func(ctx *synccontext.RegisterContext) {
+				syncContext, syncer := newFakeSyncer(t, ctx)
+				managed, err := syncer.IsManaged(syncContext, pPv.DeepCopy())
+				assert.NilError(t, err)
+				assert.Assert(t, !managed)
+			},
+		},
+		{
+			Name:                "Released virtual PV is deleted once the host PV is gone",
+			InitialVirtualState: []runtime.Object{vPvReleased},
+			Sync: func(ctx *synccontext.RegisterContext) {
+				syncContext, syncer := newFakeSyncer(t, ctx)
+				vObj := &corev1.PersistentVolume{}
+				assert.NilError(t, syncContext.VirtualClient.Get(ctx, types.NamespacedName{Name: "testpv"}, vObj))
+
+				_, err := syncer.SyncToHost(syncContext, &synccontext.SyncToHostEvent[*corev1.PersistentVolume]{
+					HostOld: pPvReleased.DeepCopy(),
+					Virtual: vObj,
+				})
+				assert.NilError(t, err)
+
+				err = syncContext.VirtualClient.Get(ctx, types.NamespacedName{Name: "testpv"}, vObj)
+				assert.Assert(t, kerrors.IsNotFound(err), "virtual PV must be gone, got %v", err)
+			},
+		},
+		{
+			// e.g. after a restart of the syncer, which didn't see the host PV anymore
+			Name:                "Released virtual PV is deleted if the host PV is gone, without the old host PV",
+			InitialVirtualState: []runtime.Object{vPvReleased},
+			Sync: func(ctx *synccontext.RegisterContext) {
+				syncContext, syncer := newFakeSyncer(t, ctx)
+				vObj := &corev1.PersistentVolume{}
+				assert.NilError(t, syncContext.VirtualClient.Get(ctx, types.NamespacedName{Name: "testpv"}, vObj))
+
+				_, err := syncer.SyncToHost(syncContext, synccontext.NewSyncToHostEvent(vObj))
+				assert.NilError(t, err)
+
+				err = syncContext.VirtualClient.Get(ctx, types.NamespacedName{Name: "testpv"}, vObj)
+				assert.Assert(t, kerrors.IsNotFound(err), "virtual PV must be gone, got %v", err)
+			},
+		},
+		{
+			Name:                "Bound virtual PV of the host is kept if the host PV is gone",
+			InitialVirtualState: []runtime.Object{vPvBound},
+			Sync: func(ctx *synccontext.RegisterContext) {
+				syncContext, syncer := newFakeSyncer(t, ctx)
+				vObj := &corev1.PersistentVolume{}
+				assert.NilError(t, syncContext.VirtualClient.Get(ctx, types.NamespacedName{Name: "testpv"}, vObj))
+
+				_, err := syncer.SyncToHost(syncContext, synccontext.NewSyncToHostEvent(vObj))
+				assert.NilError(t, err)
+				assert.NilError(t, syncContext.VirtualClient.Get(ctx, types.NamespacedName{Name: "testpv"}, vObj))
 			},
 		},
 	})

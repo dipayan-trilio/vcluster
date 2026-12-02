@@ -122,6 +122,11 @@ func (s *persistentVolumeSyncer) SyncToHost(ctx *synccontext.SyncContext, event 
 
 	// If this PV originated from the host, don't push changes back to host
 	if event.Virtual.Annotations != nil && event.Virtual.Annotations[constants.HostClusterPersistentVolumeAnnotation] != "" {
+		// The released host PV is gone (e.g. reclaimed with policy Delete, while the syncer wasn't watching it), so is
+		// the virtual PV. Nothing else cleans it up, the PersistentVolume binder of the virtual cluster is disabled.
+		if event.Virtual.Status.Phase == corev1.VolumeReleased || event.Virtual.Status.Phase == corev1.VolumeFailed {
+			return patcher.DeleteVirtualObject(ctx, event.Virtual, nil, "released host persistent volume is gone")
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -416,11 +421,14 @@ func (s *persistentVolumeSyncer) shouldSync(ctx *synccontext.SyncContext, pObj *
 
 // shouldSyncWithoutVirtualPVC decides for a host PV claimed by a host PVC of a virtual PVC that is gone.
 //
-// While the virtual PV is being deleted, the host PV is kept in sync: e.g. a dynamically provisioned PV with reclaim
-// policy Delete, whose virtual PV was deleted together with its PVC, is deleted on the host shortly after. If the host
-// PV wasn't synced anymore, its deletion would never reach the virtual PV, which would then be stuck Terminating with
-// the kubernetes.io/pv-protection finalizer: the PersistentVolume binder of the virtual cluster is disabled, so
-// nothing releases it there. A virtual PV that isn't being deleted is deleted by Sync, as before.
+// A dynamically provisioned PV with reclaim policy Delete is deleted on the host once its PVC is gone. Until then the
+// host PV is kept in sync, as long as its virtual PV exists, while
+//   - the virtual PV is being deleted (e.g. together with its PVC), or
+//   - the host PV is released (Released, Failed) or being deleted.
+//
+// Otherwise the deletion of the host PV would never reach the virtual PV, which would be left behind: stuck
+// Terminating with the kubernetes.io/pv-protection finalizer, or Released. The PersistentVolume binder of the virtual
+// cluster is disabled, so nothing cleans it up there. Any other virtual PV is deleted by Sync, as before.
 func (s *persistentVolumeSyncer) shouldSyncWithoutVirtualPVC(ctx *synccontext.SyncContext, pObj *corev1.PersistentVolume) (bool, *corev1.PersistentVolumeClaim, error) {
 	if translate.Default.IsManaged(ctx, pObj) {
 		return true, nil, nil
@@ -433,7 +441,11 @@ func (s *persistentVolumeSyncer) shouldSyncWithoutVirtualPVC(ctx *synccontext.Sy
 	}
 
 	vPV, err := s.getVirtualPV(ctx, pObj)
-	return vPV != nil && vPV.DeletionTimestamp != nil, nil, err
+	if err != nil || vPV == nil {
+		return false, nil, err
+	}
+	hostReleased := pObj.DeletionTimestamp != nil || pObj.Status.Phase == corev1.VolumeReleased || pObj.Status.Phase == corev1.VolumeFailed
+	return vPV.DeletionTimestamp != nil || hostReleased, nil, nil
 }
 
 func (s *persistentVolumeSyncer) virtualPVExists(ctx *synccontext.SyncContext, pObj *corev1.PersistentVolume) (bool, error) {
