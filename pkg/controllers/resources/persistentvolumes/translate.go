@@ -93,12 +93,38 @@ func (s *persistentVolumeSyncer) translateUpdateBackwards(ctx *synccontext.SyncC
 		}
 	}
 
-	// check claim ref. Do not copy, if it was created or cleared on virtual.
-	if !equality.Semantic.DeepEqual(vPv.Spec.ClaimRef, translatedSpec.ClaimRef) && !isClaimRefCreatedOnVirtual && !isClaimRefClearedOnVirtual {
+	// check claim ref. Do not copy, if it was created, cleared or pre-bound on virtual.
+	if !equality.Semantic.DeepEqual(vPv.Spec.ClaimRef, translatedSpec.ClaimRef) && !isClaimRefCreatedOnVirtual && !isClaimRefClearedOnVirtual &&
+		!isClaimRefPreBoundOnVirtual(ctx, vPv, pPv) {
 		if pPv.Status.Phase != corev1.VolumeAvailable {
 			vPv.Spec.ClaimRef = translatedSpec.ClaimRef
 		}
 	}
 
 	return nil
+}
+
+// isClaimRefPreBoundOnVirtual reports whether the claimRef of the virtual PV was pointed at another PVC inside the
+// vCluster (pre-binding, e.g. handing the volume over from one PVC to another), and the host PV hasn't followed yet.
+// A claimRef without UID is a pre-bind in Kubernetes: the PV is reserved for that claim, which is bound later.
+// A claimRef synced from the host always carries a UID, so a UID-less claimRef can only have been written in the
+// vCluster. Copying the host claimRef back would undo the pre-bind before the host can take it over: the host PV
+// is moved to the new claim by rebindHostClaimRef once it is Released, and the claimRef gets its UID once bound.
+func isClaimRefPreBoundOnVirtual(ctx *synccontext.SyncContext, vPv, pPv *corev1.PersistentVolume) bool {
+	vRef := vPv.Spec.ClaimRef
+	if vRef == nil || vRef.UID != "" || vRef.Name == "" || (vRef.Kind != "" && vRef.Kind != "PersistentVolumeClaim") {
+		return false
+	}
+
+	pRef := pPv.Spec.ClaimRef
+	if pRef == nil {
+		return true
+	}
+	// a verbatim copy of the host claimRef (host names), not a claim of the vCluster
+	if vRef.Name == pRef.Name && vRef.Namespace == pRef.Namespace {
+		return false
+	}
+
+	hostPvc := mappings.VirtualToHost(ctx, vRef.Name, vRef.Namespace, mappings.PersistentVolumeClaims())
+	return hostPvc.Name != pRef.Name || hostPvc.Namespace != pRef.Namespace
 }
