@@ -392,24 +392,13 @@ func (s *persistentVolumeSyncer) shouldSync(ctx *synccontext.SyncContext, pObj *
 		}
 
 		// If a virtual PV still exists, keep syncing (e.g. to update status to Available)
-		vPV := &corev1.PersistentVolume{}
-		err := s.virtualClient.Get(ctx, types.NamespacedName{Name: pObj.Name}, vPV)
-		if err == nil {
-			return true, nil, nil
-		} else if !kerrors.IsNotFound(err) {
-			return false, nil, err
-		}
-
-		return false, nil, nil
+		exists, err := s.virtualPVExists(ctx, pObj)
+		return exists, nil, err
 	}
 
 	vName := mappings.HostToVirtual(ctx, pObj.Spec.ClaimRef.Name, pObj.Spec.ClaimRef.Namespace, nil, mappings.PersistentVolumeClaims())
 	if vName.Name == "" {
-		if translate.Default.IsManaged(ctx, pObj) {
-			return true, nil, nil
-		}
-
-		return translate.Default.IsTargetedNamespace(ctx, pObj.Spec.ClaimRef.Namespace) && pObj.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimRetain, nil, nil
+		return s.shouldSyncWithoutVirtualPVC(ctx, pObj)
 	}
 
 	vPvc := &corev1.PersistentVolumeClaim{}
@@ -417,14 +406,51 @@ func (s *persistentVolumeSyncer) shouldSync(ctx *synccontext.SyncContext, pObj *
 	if err != nil {
 		if !kerrors.IsNotFound(err) {
 			return false, nil, err
-		} else if translate.Default.IsManaged(ctx, pObj) {
-			return true, nil, nil
 		}
 
-		return translate.Default.IsTargetedNamespace(ctx, pObj.Spec.ClaimRef.Namespace) && pObj.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimRetain, nil, nil
+		return s.shouldSyncWithoutVirtualPVC(ctx, pObj)
 	}
 
 	return true, vPvc, nil
+}
+
+// shouldSyncWithoutVirtualPVC decides for a host PV claimed by a host PVC of a virtual PVC that is gone.
+//
+// While the virtual PV is being deleted, the host PV is kept in sync: e.g. a dynamically provisioned PV with reclaim
+// policy Delete, whose virtual PV was deleted together with its PVC, is deleted on the host shortly after. If the host
+// PV wasn't synced anymore, its deletion would never reach the virtual PV, which would then be stuck Terminating with
+// the kubernetes.io/pv-protection finalizer: the PersistentVolume binder of the virtual cluster is disabled, so
+// nothing releases it there. A virtual PV that isn't being deleted is deleted by Sync, as before.
+func (s *persistentVolumeSyncer) shouldSyncWithoutVirtualPVC(ctx *synccontext.SyncContext, pObj *corev1.PersistentVolume) (bool, *corev1.PersistentVolumeClaim, error) {
+	if translate.Default.IsManaged(ctx, pObj) {
+		return true, nil, nil
+	}
+	if !translate.Default.IsTargetedNamespace(ctx, pObj.Spec.ClaimRef.Namespace) {
+		return false, nil, nil
+	}
+	if pObj.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimRetain {
+		return true, nil, nil
+	}
+
+	vPV, err := s.getVirtualPV(ctx, pObj)
+	return vPV != nil && vPV.DeletionTimestamp != nil, nil, err
+}
+
+func (s *persistentVolumeSyncer) virtualPVExists(ctx *synccontext.SyncContext, pObj *corev1.PersistentVolume) (bool, error) {
+	vPV, err := s.getVirtualPV(ctx, pObj)
+	return vPV != nil, err
+}
+
+func (s *persistentVolumeSyncer) getVirtualPV(ctx *synccontext.SyncContext, pObj *corev1.PersistentVolume) (*corev1.PersistentVolume, error) {
+	vPV := &corev1.PersistentVolume{}
+	err := s.virtualClient.Get(ctx, types.NamespacedName{Name: pObj.Name}, vPV)
+	if err == nil {
+		return vPV, nil
+	} else if !kerrors.IsNotFound(err) {
+		return nil, err
+	}
+
+	return nil, nil
 }
 
 func (s *persistentVolumeSyncer) IsManaged(ctx *synccontext.SyncContext, pObj client.Object) (bool, error) {
